@@ -1,0 +1,220 @@
+name: Check Beyond Compare Release
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily at 02:00 Asia/Shanghai.
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  check-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Discover current release
+        id: discover
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from __future__ import annotations
+
+          import html
+          import json
+          import os
+          import re
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          BASE_URL = "https://www.scootersoftware.com"
+          DOWNLOAD_URL = f"{BASE_URL}/download"
+          USER_AGENT = "beyondcompare-release-mirror/1.0"
+          LINK_RE = re.compile(r"""href=["']([^"']+)["']""", re.IGNORECASE)
+          CURRENT_RE = re.compile(
+              r"Current Version:\s*(?:&nbsp;|\s)*v?([0-9]+(?:\.[0-9]+)+).*?"
+              r"build\s+([0-9]+)",
+              re.IGNORECASE | re.DOTALL,
+          )
+
+          def fetch_text(url: str) -> str:
+              req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  charset = resp.headers.get_content_charset() or "utf-8"
+                  return resp.read().decode(charset, errors="replace")
+
+          def find_links(page_url: str, body: str) -> list[str]:
+              links = []
+              for match in LINK_RE.finditer(body):
+                  href = html.unescape(match.group(1)).strip()
+                  if not href or href.startswith(("#", "javascript:", "mailto:")):
+                      continue
+                  links.append(urllib.parse.urljoin(page_url, href))
+              return links
+
+          def discover_pages(download_html: str) -> list[str]:
+              wanted_paths = {
+                  "/download/user_translations",
+                  "/download/user_translations_mac",
+                  "/kb/dl5_winalternate",
+              }
+              pages = [DOWNLOAD_URL]
+              for link in find_links(DOWNLOAD_URL, download_html):
+                  parsed = urllib.parse.urlparse(link)
+                  if parsed.path.rstrip("/") in wanted_paths:
+                      pages.append(urllib.parse.urlunparse(parsed._replace(query="", fragment="")))
+              return sorted(dict.fromkeys(pages))
+
+          download_html = fetch_text(DOWNLOAD_URL)
+          current = CURRENT_RE.search(download_html)
+          if not current:
+              raise SystemExit("Could not find current version/build on Scooter Software download page")
+
+          version, build = current.group(1), current.group(2)
+          version_build = f"{version}.{build}"
+          downloads = {}
+
+          for page in discover_pages(download_html):
+              body = download_html if page == DOWNLOAD_URL else fetch_text(page)
+              for link in find_links(page, body):
+                  parsed = urllib.parse.urlparse(link)
+                  if parsed.netloc != "www.scootersoftware.com" or not parsed.path.startswith("/files/"):
+                      continue
+                  filename = Path(urllib.parse.unquote(parsed.path)).name
+                  if version_build not in filename:
+                      continue
+                  url = urllib.parse.urlunparse(parsed._replace(query="", fragment=""))
+                  downloads[filename] = {
+                      "filename": filename,
+                      "url": url,
+                      "source_page": page,
+                  }
+
+          ordered = sorted(downloads.values(), key=lambda item: item["filename"].lower())
+          if not ordered:
+              raise SystemExit(f"No downloads found for {version_build}")
+
+          Path("dist").mkdir(exist_ok=True)
+          manifest = {
+              "version": version,
+              "build": build,
+              "tag": f"v{version_build}",
+              "download_count": len(ordered),
+              "downloads": ordered,
+          }
+          Path("dist/manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"version={version}", file=out)
+              print(f"build={build}", file=out)
+              print(f"tag=v{version_build}", file=out)
+              print(f"count={len(ordered)}", file=out)
+          PY
+
+      - name: Check whether release already exists
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.discover.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists; nothing to do."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG does not exist; downloading installers."
+          fi
+
+      - name: Download installers
+        if: steps.release.outputs.exists == 'false'
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from __future__ import annotations
+
+          import json
+          import time
+          import urllib.request
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from pathlib import Path
+
+          USER_AGENT = "beyondcompare-release-mirror/1.0"
+          DIST = Path("dist")
+          manifest = json.loads((DIST / "manifest.json").read_text())
+
+          def download_one(item: dict[str, str]) -> str:
+              filename = item["filename"]
+              dest = DIST / filename
+              tmp = dest.with_suffix(dest.suffix + ".part")
+              for attempt in range(1, 4):
+                  try:
+                      req = urllib.request.Request(item["url"], headers={"User-Agent": USER_AGENT})
+                      with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
+                          while True:
+                              chunk = resp.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              out.write(chunk)
+                      tmp.replace(dest)
+                      return f"downloaded {filename}"
+                  except Exception:
+                      if attempt == 3:
+                          if tmp.exists():
+                              tmp.unlink()
+                          raise
+                      time.sleep(attempt * 3)
+              return f"failed {filename}"
+
+          with ThreadPoolExecutor(max_workers=4) as executor:
+              futures = [executor.submit(download_one, item) for item in manifest["downloads"]]
+              for future in as_completed(futures):
+                  print(future.result(), flush=True)
+          PY
+
+      - name: Verify downloads
+        if: steps.release.outputs.exists == 'false'
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          from pathlib import Path
+
+          root = Path("dist")
+          manifest = json.loads((root / "manifest.json").read_text())
+          missing = [item["filename"] for item in manifest["downloads"] if not (root / item["filename"]).is_file()]
+          part_files = list(root.glob("*.part"))
+          if missing:
+              raise SystemExit("Missing downloads: " + ", ".join(missing))
+          if part_files:
+              raise SystemExit("Partial downloads remain: " + ", ".join(p.name for p in part_files))
+          print(f"Verified {manifest['download_count']} installers.")
+          PY
+
+      - name: Create release notes
+        if: steps.release.outputs.exists == 'false'
+        shell: bash
+        run: |
+          cat > release-notes.md <<'EOF'
+          Automated mirror of the current Beyond Compare public downloads from Scooter Software.
+
+          Source: https://www.scootersoftware.com/download
+
+          See `manifest.json` for the discovered source pages and original download URLs.
+          EOF
+
+      - name: Publish GitHub release
+        if: steps.release.outputs.exists == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.discover.outputs.tag }}
+          VERSION: ${{ steps.discover.outputs.version }}
+          BUILD: ${{ steps.discover.outputs.build }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Beyond Compare ${VERSION} build ${BUILD}" \
+            --notes-file release-notes.md
+
