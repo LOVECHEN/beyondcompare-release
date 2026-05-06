@@ -13,7 +13,7 @@ jobs:
   check-release:
     runs-on: ubuntu-latest
     steps:
-      - name: Discover current release
+      - name: Discover current release assets
         id: discover
         shell: bash
         run: |
@@ -30,13 +30,22 @@ jobs:
 
           BASE_URL = "https://www.scootersoftware.com"
           DOWNLOAD_URL = f"{BASE_URL}/download"
-          USER_AGENT = "beyondcompare-release-mirror/1.0"
+          MORE_FORMATS_URL = f"{BASE_URL}/kb/moreformats?version=5"
+          USER_AGENT = "beyondcompare-release-mirror/1.1"
           LINK_RE = re.compile(r"""href=["']([^"']+)["']""", re.IGNORECASE)
           CURRENT_RE = re.compile(
               r"Current Version:\s*(?:&nbsp;|\s)*v?([0-9]+(?:\.[0-9]+)+).*?"
               r"build\s+([0-9]+)",
               re.IGNORECASE | re.DOTALL,
           )
+          FORMAT_NODE_RE = re.compile(
+              r'<div[^>]+class="[^"]*format-node[^"]*"[^>]+id="([^"]+)"'
+              r'[^>]+data-format-version="([^"]+)"'
+              r'[^>]+data-format-platform="([^"]+)"'
+              r'[^>]+data-format-alt="([^"]+)"',
+              re.IGNORECASE,
+          )
+          SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
           def fetch_text(url: str) -> str:
               req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -53,7 +62,22 @@ jobs:
                   links.append(urllib.parse.urljoin(page_url, href))
               return links
 
-          def discover_pages(download_html: str) -> list[str]:
+          def add_static_file(downloads: dict[str, dict], url: str, source_page: str, category: str) -> None:
+              parsed = urllib.parse.urlparse(url)
+              if parsed.netloc != "www.scootersoftware.com" or not parsed.path.startswith("/files/"):
+                  return
+              filename = Path(urllib.parse.unquote(parsed.path)).name
+              if category == "color-scheme" and "-BC5." not in filename:
+                  return
+              downloads[filename] = {
+                  "filename": filename,
+                  "kind": "static",
+                  "category": category,
+                  "url": urllib.parse.urlunparse(parsed._replace(query="", fragment="")),
+                  "source_page": source_page,
+              }
+
+          def discover_installer_pages(download_html: str) -> list[str]:
               wanted_paths = {
                   "/download/user_translations",
                   "/download/user_translations_mac",
@@ -66,6 +90,84 @@ jobs:
                       pages.append(urllib.parse.urlunparse(parsed._replace(query="", fragment="")))
               return sorted(dict.fromkeys(pages))
 
+          def discover_extra_pages(download_html: str) -> list[tuple[str, str]]:
+              wanted = {
+                  "/kb/morecolors": "color-scheme",
+                  "/kb/misc_downloads": "integration",
+              }
+              pages: dict[str, str] = {}
+              for link in find_links(DOWNLOAD_URL, download_html):
+                  parsed = urllib.parse.urlparse(link)
+                  category = wanted.get(parsed.path.rstrip("/"))
+                  if category:
+                      pages[urllib.parse.urlunparse(parsed._replace(query="", fragment=""))] = category
+              for path, category in wanted.items():
+                  pages.setdefault(f"{BASE_URL}{path}", category)
+              return sorted(pages.items())
+
+          def safe_format_filename(platform: str, format_id: str) -> str:
+              safe_id = SAFE_NAME_RE.sub("_", format_id).strip("_")
+              return f"BCFormat_{platform}_{safe_id}.bcpkg"
+
+          def discover_formats(downloads: dict[str, dict]) -> None:
+              platforms = ("Windows", "macOS", "Linux")
+              request_url = f"{BASE_URL}/request/embed/moreformats/kb:moreformats"
+
+              for platform in platforms:
+                  site_platform = "Mac" if platform == "macOS" else platform
+                  page_url = f"{MORE_FORMATS_URL}&platform={site_platform}"
+                  body = fetch_text(page_url)
+                  items = []
+                  for format_id, versions, site_platforms, alt in FORMAT_NODE_RE.findall(body):
+                      if "5" not in versions.split(","):
+                          continue
+                      if site_platform not in site_platforms.split(","):
+                          continue
+                      items.append({"id": format_id, "alt": alt})
+
+                  if not items:
+                      raise SystemExit(f"No BC5 file formats found for {platform}")
+
+                  all_fields = {
+                      "version": "5",
+                      "platform": site_platform,
+                      "keywords": "",
+                      "download": "1",
+                  }
+                  for item in items:
+                      all_fields[f"sel|{item['id']}"] = item["alt"]
+
+                  downloads[f"BCFormats_{platform}.bcpkg"] = {
+                      "filename": f"BCFormats_{platform}.bcpkg",
+                      "kind": "generated-format",
+                      "category": "file-format-bundle",
+                      "platform": platform,
+                      "format_count": len(items),
+                      "url": request_url,
+                      "source_page": page_url,
+                      "form_fields": all_fields,
+                  }
+
+                  for item in items:
+                      fields = {
+                          "version": "5",
+                          "platform": site_platform,
+                          "keywords": "",
+                          "download": "1",
+                          f"sel|{item['id']}": item["alt"],
+                      }
+                      filename = safe_format_filename(platform, item["id"])
+                      downloads[filename] = {
+                          "filename": filename,
+                          "kind": "generated-format",
+                          "category": "file-format-single",
+                          "platform": platform,
+                          "format_id": item["id"],
+                          "url": request_url,
+                          "source_page": page_url,
+                          "form_fields": fields,
+                      }
+
           download_html = fetch_text(DOWNLOAD_URL)
           current = CURRENT_RE.search(download_html)
           if not current:
@@ -73,35 +175,34 @@ jobs:
 
           version, build = current.group(1), current.group(2)
           version_build = f"{version}.{build}"
-          downloads = {}
+          downloads: dict[str, dict] = {}
 
-          for page in discover_pages(download_html):
+          for page in discover_installer_pages(download_html):
               body = download_html if page == DOWNLOAD_URL else fetch_text(page)
               for link in find_links(page, body):
                   parsed = urllib.parse.urlparse(link)
-                  if parsed.netloc != "www.scootersoftware.com" or not parsed.path.startswith("/files/"):
-                      continue
                   filename = Path(urllib.parse.unquote(parsed.path)).name
-                  if version_build not in filename:
-                      continue
-                  url = urllib.parse.urlunparse(parsed._replace(query="", fragment=""))
-                  downloads[filename] = {
-                      "filename": filename,
-                      "url": url,
-                      "source_page": page,
-                  }
+                  if version_build in filename:
+                      add_static_file(downloads, link, page, "installer")
+
+          for page, category in discover_extra_pages(download_html):
+              body = fetch_text(page)
+              for link in find_links(page, body):
+                  add_static_file(downloads, link, page, category)
+
+          discover_formats(downloads)
 
           ordered = sorted(downloads.values(), key=lambda item: item["filename"].lower())
           if not ordered:
-              raise SystemExit(f"No downloads found for {version_build}")
+              raise SystemExit(f"No assets found for {version_build}")
 
           Path("dist").mkdir(exist_ok=True)
           manifest = {
               "version": version,
               "build": build,
               "tag": f"v{version_build}",
-              "download_count": len(ordered),
-              "downloads": ordered,
+              "asset_count": len(ordered),
+              "assets": ordered,
           }
           Path("dist/manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 
@@ -112,52 +213,116 @@ jobs:
               print(f"count={len(ordered)}", file=out)
           PY
 
-      - name: Check whether release already exists
+      - name: Inspect existing release
         id: release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.discover.outputs.tag }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets > release.json 2>/dev/null; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Release $TAG already exists; nothing to do."
+            jq -r '.assets[].name' release.json | sort > existing-assets.txt
+            echo "Release $TAG exists; missing assets will be uploaded."
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Release $TAG does not exist; downloading installers."
+            : > existing-assets.txt
+            echo "Release $TAG does not exist; all assets will be uploaded."
           fi
 
-      - name: Download installers
-        if: steps.release.outputs.exists == 'false'
+      - name: Select assets to upload
+        id: select
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          manifest = json.loads(Path("dist/manifest.json").read_text())
+          existing = set(Path("existing-assets.txt").read_text().splitlines())
+          wanted = []
+          skipped = []
+
+          for item in manifest["assets"]:
+              if item["filename"] in existing:
+                  skipped.append(item["filename"])
+              else:
+                  wanted.append(item)
+
+          Path("wanted-assets.json").write_text(json.dumps(wanted, indent=2, ensure_ascii=False) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"wanted={len(wanted)}", file=out)
+              print(f"skipped={len(skipped)}", file=out)
+
+          print(f"Manifest assets: {len(manifest['assets'])}")
+          print(f"Existing release assets skipped: {len(skipped)}")
+          print(f"Assets to download/upload: {len(wanted)}")
+          PY
+
+      - name: Download missing assets
+        if: steps.select.outputs.wanted != '0'
         shell: bash
         run: |
           python3 <<'PY'
           from __future__ import annotations
 
+          import http.cookiejar
           import json
           import time
+          import urllib.parse
           import urllib.request
           from concurrent.futures import ThreadPoolExecutor, as_completed
           from pathlib import Path
 
-          USER_AGENT = "beyondcompare-release-mirror/1.0"
+          USER_AGENT = "beyondcompare-release-mirror/1.1"
           DIST = Path("dist")
-          manifest = json.loads((DIST / "manifest.json").read_text())
+          wanted = json.loads(Path("wanted-assets.json").read_text())
 
-          def download_one(item: dict[str, str]) -> str:
+          def download_static(item: dict, dest: Path) -> None:
+              req = urllib.request.Request(item["url"], headers={"User-Agent": USER_AGENT})
+              with urllib.request.urlopen(req, timeout=180) as resp, dest.open("wb") as out:
+                  while True:
+                      chunk = resp.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      out.write(chunk)
+
+          def download_generated_format(item: dict, dest: Path) -> None:
+              cookie_jar = http.cookiejar.CookieJar()
+              opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar))
+              headers = {"User-Agent": USER_AGENT}
+              opener.open(urllib.request.Request(item["source_page"], headers=headers), timeout=60).read()
+              data = urllib.parse.urlencode(item["form_fields"]).encode()
+              req = urllib.request.Request(
+                  item["url"],
+                  data=data,
+                  headers={
+                      "User-Agent": USER_AGENT,
+                      "Content-Type": "application/x-www-form-urlencoded",
+                      "Referer": item["source_page"],
+                  },
+              )
+              with opener.open(req, timeout=180) as resp, dest.open("wb") as out:
+                  while True:
+                      chunk = resp.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      out.write(chunk)
+
+          def download_one(item: dict) -> str:
               filename = item["filename"]
               dest = DIST / filename
               tmp = dest.with_suffix(dest.suffix + ".part")
               for attempt in range(1, 4):
                   try:
-                      req = urllib.request.Request(item["url"], headers={"User-Agent": USER_AGENT})
-                      with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
-                          while True:
-                              chunk = resp.read(1024 * 1024)
-                              if not chunk:
-                                  break
-                              out.write(chunk)
+                      if item["kind"] == "generated-format":
+                          download_generated_format(item, tmp)
+                      else:
+                          download_static(item, tmp)
                       tmp.replace(dest)
+                      if dest.stat().st_size == 0:
+                          raise RuntimeError("empty asset")
                       return f"downloaded {filename}"
                   except Exception:
                       if attempt == 3:
@@ -168,13 +333,13 @@ jobs:
               return f"failed {filename}"
 
           with ThreadPoolExecutor(max_workers=4) as executor:
-              futures = [executor.submit(download_one, item) for item in manifest["downloads"]]
+              futures = [executor.submit(download_one, item) for item in wanted]
               for future in as_completed(futures):
                   print(future.result(), flush=True)
           PY
 
-      - name: Verify downloads
-        if: steps.release.outputs.exists == 'false'
+      - name: Verify missing assets
+        if: steps.select.outputs.wanted != '0'
         shell: bash
         run: |
           python3 <<'PY'
@@ -182,14 +347,14 @@ jobs:
           from pathlib import Path
 
           root = Path("dist")
-          manifest = json.loads((root / "manifest.json").read_text())
-          missing = [item["filename"] for item in manifest["downloads"] if not (root / item["filename"]).is_file()]
+          wanted = json.loads(Path("wanted-assets.json").read_text())
+          missing = [item["filename"] for item in wanted if not (root / item["filename"]).is_file()]
           part_files = list(root.glob("*.part"))
           if missing:
               raise SystemExit("Missing downloads: " + ", ".join(missing))
           if part_files:
               raise SystemExit("Partial downloads remain: " + ", ".join(p.name for p in part_files))
-          print(f"Verified {manifest['download_count']} installers.")
+          print(f"Verified {len(wanted)} missing assets.")
           PY
 
       - name: Create release notes
@@ -199,12 +364,12 @@ jobs:
           cat > release-notes.md <<'EOF'
           Automated mirror of the current Beyond Compare public downloads from Scooter Software.
 
-          Source: https://www.scootersoftware.com/download
+          Sources include installers, alternate installers, user translations, BC5 file-format packages, BC5 color schemes, and integration helper files.
 
-          See `manifest.json` for the discovered source pages and original download URLs.
+          See `manifest.json` for discovered source pages, original download URLs, and generated package metadata.
           EOF
 
-      - name: Publish GitHub release
+      - name: Publish new GitHub release
         if: steps.release.outputs.exists == 'false'
         shell: bash
         env:
@@ -218,3 +383,21 @@ jobs:
             --title "Beyond Compare ${VERSION} build ${BUILD}" \
             --notes-file release-notes.md
 
+      - name: Upload missing assets to existing release
+        if: steps.release.outputs.exists == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.discover.outputs.tag }}
+        run: |
+          files=(dist/manifest.json)
+          while IFS= read -r name; do
+            files+=("dist/$name")
+          done < <(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for item in json.loads(Path("wanted-assets.json").read_text()):
+              print(item["filename"])
+          PY
+          )
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
